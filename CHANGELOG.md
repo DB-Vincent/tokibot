@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* OpenCode 2 has a new plugin API, so the plugin the installer writes now uses it
+  (the same file keeps OpenCode 1 working). OpenCode 2 also stopped sending the idle
+  event: the "done" mood and the token counts now come from the end of a session's
+  execution.
 * Up to three Wi-Fi networks: `[wifi2]` and `[wifi3]` in `tokibot.toml` or on the
   settings page, e.g. home Wi-Fi and a phone hotspot. The gotchi joins whichever is
   in reach, `[wifi]` first, and asks for a new address after every switch.

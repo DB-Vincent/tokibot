@@ -108,54 +108,118 @@ PLUGINS = {
     "opencode": """// Tokibot: reports OpenCode sessions to the gotchi, with the token counts of
 // every finished reply. Written by the Tokibot installer; it removes it again.
 """ + PLUGIN_SEND + """
-const fed = new Set<string>()
-const food: Record<string, { input: number; output: number; cache_read: number; cache_write: number }> = {}
-const prompted = new Set<string>()
-const calls: Record<string, unknown> = {}          // callID → args, for the shell command afterwards
+type Food = { input: number; output: number; cache_read: number; cache_write: number }
 
-export const Tokibot = async ({ directory }: { directory: string }) => {
-  const base = (sid: string) => ({ session_id: sid, cwd: directory })
-  return {
-    event: async ({ event }: { event: any }) => {
-      const p = event.properties || {}
-      if (event.type === "session.created") send("SessionStart", base(p.info?.id ?? ""))
-      else if (event.type === "session.deleted") send("SessionEnd", base(p.info?.id ?? ""))
-      else if (event.type === "session.error") send("StopFailure", { ...base(p.sessionID ?? ""), error: "unknown" })
-      else if (event.type === "permission.asked" || event.type === "permission.updated")
-        send("PermissionRequest", { ...base(p.sessionID ?? ""), tool_name: p.type ?? "" })
-      else if (event.type === "session.compacted") send("PreCompact", base(p.sessionID ?? ""))
-      else if (event.type === "message.updated") {
-        const m = p.info || {}
-        if (m.role === "user" && !prompted.has(m.id)) {
-          prompted.add(m.id)
-          send("UserPromptSubmit", base(m.sessionID ?? ""))
-        } else if (m.role === "assistant" && m.time?.completed && m.tokens && !fed.has(m.id)) {
-          fed.add(m.id)
-          const f = (food[m.sessionID] ??= { input: 0, output: 0, cache_read: 0, cache_write: 0 })
-          f.input += m.tokens.input ?? 0
-          f.output += (m.tokens.output ?? 0) + (m.tokens.reasoning ?? 0)
-          f.cache_read += m.tokens.cache?.read ?? 0
-          f.cache_write += m.tokens.cache?.write ?? 0
-        }
-      } else if (event.type === "session.idle") {
-        const sid = p.sessionID ?? ""
-        const tokens = food[sid]
-        delete food[sid]
-        send("Stop", tokens ? { ...base(sid), tokens } : base(sid))
+// OpenCode 1 (1.18.29 and newer) calls server(); OpenCode 2 calls setup(ctx).
+export default {
+  id: "tokibot",
+
+  // OpenCode 2: events come from the event stream, tools from the tool hooks.
+  async setup(ctx: any) {
+    const food: Record<string, Food> = {}
+    const stopped = new Set<string>()
+    const base = (sid: string) => ({ session_id: sid, cwd: ctx.location.directory })
+
+    const eat = (sid: string, tokens: any) => {
+      if (!sid || !tokens) return
+      const f = (food[sid] ??= { input: 0, output: 0, cache_read: 0, cache_write: 0 })
+      f.input += tokens.input ?? 0
+      f.output += (tokens.output ?? 0) + (tokens.reasoning ?? 0)
+      f.cache_read += tokens.cache?.read ?? 0
+      f.cache_write += tokens.cache?.write ?? 0
+    }
+
+    const finish = (sid: string, event: string, extra: Record<string, unknown> = {}) => {
+      if (!sid || stopped.has(sid)) return
+      stopped.add(sid)
+      const tokens = food[sid]
+      delete food[sid]
+      send(event, tokens ? { ...base(sid), ...extra, tokens } : { ...base(sid), ...extra })
+    }
+
+    const controller = new AbortController()
+    void (async () => {
+      for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+        const d: any = event.data ?? {}
+        const sid: string = d.sessionID ?? ""
+        if (event.type === "session.created") send("SessionStart", base(sid))
+        else if (event.type === "session.deleted") send("SessionEnd", base(sid))
+        else if (event.type === "session.execution.started") stopped.delete(sid)
+        else if (event.type === "session.execution.succeeded" || event.type === "session.execution.interrupted")
+          finish(sid, "Stop")
+        else if (event.type === "session.execution.failed") finish(sid, "StopFailure", { error: "unknown" })
+        else if (event.type === "permission.asked")
+          send("PermissionRequest", { ...base(sid), tool_name: d.action ?? "" })
+        else if (event.type === "session.compaction.started") send("PreCompact", base(sid))
+        else if (event.type === "session.inbox.enqueued" && d.item?.type === "user") {
+          stopped.delete(sid)
+          send("UserPromptSubmit", base(sid))
+        } else if (event.type === "session.step.ended" || event.type === "session.step.failed")
+          eat(sid, d.tokens)
+        else if (event.type === "session.compaction.ended") eat(sid, d.tokens)
       }
-    },
-    "tool.execute.before": async (input: any, output: any) => {
-      calls[input.callID] = output.args ?? {}
-      send("PreToolUse", { ...base(input.sessionID ?? ""), tool_name: input.tool, tool_input: output.args ?? {} })
-    },
-    "tool.execute.after": async (input: any, output: any) => {
-      const args = calls[input.callID] ?? input.args ?? {}
-      delete calls[input.callID]
-      const failed = output?.metadata?.error || output?.metadata?.exit > 0
-      send(failed ? "PostToolUseFailure" : "PostToolUse",
-           { ...base(input.sessionID ?? ""), tool_name: input.tool, tool_input: args })
-    },
-  }
+    })().catch(() => {})
+
+    await ctx.tool.hook("execute.before", (event: any) => {
+      send("PreToolUse", { ...base(event.sessionID), tool_name: event.tool, tool_input: event.input ?? {} })
+    })
+    await ctx.tool.hook("execute.after", (event: any) => {
+      send(event.status === "error" ? "PostToolUseFailure" : "PostToolUse",
+           { ...base(event.sessionID), tool_name: event.tool, tool_input: event.input ?? {} })
+    })
+
+    return () => controller.abort()
+  },
+
+  // OpenCode 1
+  async server({ directory }: { directory: string }) {
+    const fed = new Set<string>()
+    const food: Record<string, Food> = {}
+    const prompted = new Set<string>()
+    const calls: Record<string, unknown> = {}          // callID → args, for the shell command afterwards
+    const base = (sid: string) => ({ session_id: sid, cwd: directory })
+    return {
+      event: async ({ event }: { event: any }) => {
+        const p = event.properties || {}
+        if (event.type === "session.created") send("SessionStart", base(p.info?.id ?? ""))
+        else if (event.type === "session.deleted") send("SessionEnd", base(p.info?.id ?? ""))
+        else if (event.type === "session.error") send("StopFailure", { ...base(p.sessionID ?? ""), error: "unknown" })
+        else if (event.type === "permission.asked" || event.type === "permission.updated")
+          send("PermissionRequest", { ...base(p.sessionID ?? ""), tool_name: p.type ?? "" })
+        else if (event.type === "session.compacted") send("PreCompact", base(p.sessionID ?? ""))
+        else if (event.type === "message.updated") {
+          const m = p.info || {}
+          if (m.role === "user" && !prompted.has(m.id)) {
+            prompted.add(m.id)
+            send("UserPromptSubmit", base(m.sessionID ?? ""))
+          } else if (m.role === "assistant" && m.time?.completed && m.tokens && !fed.has(m.id)) {
+            fed.add(m.id)
+            const f = (food[m.sessionID] ??= { input: 0, output: 0, cache_read: 0, cache_write: 0 })
+            f.input += m.tokens.input ?? 0
+            f.output += (m.tokens.output ?? 0) + (m.tokens.reasoning ?? 0)
+            f.cache_read += m.tokens.cache?.read ?? 0
+            f.cache_write += m.tokens.cache?.write ?? 0
+          }
+        } else if (event.type === "session.idle") {
+          const sid = p.sessionID ?? ""
+          const tokens = food[sid]
+          delete food[sid]
+          send("Stop", tokens ? { ...base(sid), tokens } : base(sid))
+        }
+      },
+      "tool.execute.before": async (input: any, output: any) => {
+        calls[input.callID] = output.args ?? {}
+        send("PreToolUse", { ...base(input.sessionID ?? ""), tool_name: input.tool, tool_input: output.args ?? {} })
+      },
+      "tool.execute.after": async (input: any, output: any) => {
+        const args = calls[input.callID] ?? input.args ?? {}
+        delete calls[input.callID]
+        const failed = output?.metadata?.error || output?.metadata?.exit > 0
+        send(failed ? "PostToolUseFailure" : "PostToolUse",
+             { ...base(input.sessionID ?? ""), tool_name: input.tool, tool_input: args })
+      },
+    }
+  },
 }
 """,
     "amp": """// Tokibot: reports Amp threads to the gotchi. Written by the Tokibot installer;
